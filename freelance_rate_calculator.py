@@ -57,11 +57,12 @@ class FreelanceRateCalculator:
         effective_hourly_rate = annual_gross / total_hours_per_year
         
         # Calculate actual working days (excluding annual leave)
-        # Standard working days per year minus annual leave
-        actual_working_days_per_year = self.working_days_per_year - self.annual_leave_days
+        # For part-time work: total hours / hours per day
+        actual_working_days_per_year = total_hours_per_year / self.hours_per_day
         
-        # Calculate current day rate based on actual working days
-        current_day_rate = annual_gross / actual_working_days_per_year
+        # Calculate current day rate based on basic hourly rate and hours worked
+        # This represents what you actually earn per working day
+        current_day_rate = self.basic_rate * self.hours_per_day * (1 + self.expected_rise)
         
         return {
             'annual_gross': annual_gross,
@@ -73,10 +74,17 @@ class FreelanceRateCalculator:
             'current_day_rate': current_day_rate
         }
     
-    def calculate_tax_and_ni(self, annual_income, use_personal_allowance=True):
-        """Calculate income tax and National Insurance"""
+    def calculate_tax_and_ni(self, annual_income, use_personal_allowance=True, allowance_fraction=1.0):
+        """Calculate income tax and National Insurance
+        
+        Args:
+            annual_income: Annual gross income
+            use_personal_allowance: Whether to use personal allowance at all
+            allowance_fraction: What fraction of personal allowance to use (0.0 to 1.0)
+        """
         if use_personal_allowance:
-            taxable_income = max(0, annual_income - self.personal_allowance)
+            allowance_to_use = self.personal_allowance * allowance_fraction
+            taxable_income = max(0, annual_income - allowance_to_use)
         else:
             taxable_income = annual_income
         
@@ -98,97 +106,82 @@ class FreelanceRateCalculator:
         """Calculate freelance rates for different scenarios"""
         current_pos = self.calculate_current_position()
         
-        # Use the actual day rate (excluding holidays) as the baseline for freelance rate
-        baseline_day_rate = current_pos['current_day_rate']
+        # First calculate to match current net (no markup)
+        target_net_base = current_pos['annual_net_estimate']
         
-        # Add 15% markup for freelance expenses, uncertainty, sick leave, etc.
-        markup_percentage = 0.15
-        recommended_day_rate = baseline_day_rate * (1 + markup_percentage)
-        recommended_hourly_rate = recommended_day_rate / self.hours_per_day
-        
-        # Calculate annual gross needed for this day rate
-        annual_gross_needed = recommended_day_rate * self.freelance_days_per_year
+        # Then add 20% for lost benefits/risks
+        markup_percentage = 0.20
+        target_net_with_markup = target_net_base * (1 + markup_percentage)
         
         scenarios = {}
         
-        # Scenario 1: With personal allowance
-        scenarios['with_allowance'] = self._calculate_scenario_from_day_rate(
-            recommended_day_rate, recommended_hourly_rate, annual_gross_needed, 
-            baseline_day_rate, True, "With Personal Allowance"
-        )
-        
-        # Scenario 2: Without personal allowance
-        scenarios['without_allowance'] = self._calculate_scenario_from_day_rate(
-            recommended_day_rate, recommended_hourly_rate, annual_gross_needed,
-            baseline_day_rate, False, "Without Personal Allowance"
+        # With proportional personal allowance (3.5/5 = 70%)
+        allowance_fraction = self.freelance_days_per_week / 5.0
+        scenarios['proportional_allowance'] = self._calculate_scenario(
+            target_net_base, target_net_with_markup, True, 
+            f"Proportional Personal Allowance ({allowance_fraction:.0%})", 
+            current_pos['current_day_rate'], allowance_fraction, markup_percentage
         )
         
         return current_pos, scenarios
     
-    def _calculate_scenario_from_day_rate(self, day_rate, hourly_rate, annual_gross, baseline_day_rate, use_allowance, scenario_name):
-        """Calculate scenario based on day rate approach"""
-        # Calculate tax and NI on the annual gross
-        tax, ni = self.calculate_tax_and_ni(annual_gross, use_allowance)
-        net_annual = annual_gross - tax - ni
-        
-        markup_percentage = 0.15  # 15% markup
-        
-        return {
-            'scenario_name': scenario_name,
-            'gross_annual': annual_gross,
-            'tax': tax,
-            'ni': ni,
-            'net_annual': net_annual,
-            'daily_rate': baseline_day_rate,
-            'hourly_rate': baseline_day_rate / self.hours_per_day,
-            'daily_rate_with_markup': day_rate,
-            'hourly_rate_with_markup': hourly_rate,
-            'use_allowance': use_allowance,
-            'markup_percentage': markup_percentage * 100
-        }
-    
-    def _calculate_scenario(self, target_net, use_allowance, scenario_name):
+    def _calculate_scenario(self, target_net_base, target_net_with_markup, use_allowance, 
+                           scenario_name, current_day_rate, allowance_fraction, markup_percentage):
         """Calculate required daily rate for a scenario"""
-        # Iteratively find the gross income needed to achieve target net
-        gross_income = target_net * 1.4  # Starting estimate
         
+        # First: Calculate gross needed to match current net (no markup)
+        gross_base = target_net_base * 1.4  # Starting estimate
         for _ in range(20):  # Max iterations
-            tax, ni = self.calculate_tax_and_ni(gross_income, use_allowance)
-            net_income = gross_income - tax - ni
-            
-            if abs(net_income - target_net) < 100:  # Within £100
+            tax_base, ni_base = self.calculate_tax_and_ni(gross_base, use_allowance, allowance_fraction)
+            net_base = gross_base - tax_base - ni_base
+            if abs(net_base - target_net_base) < 100:  # Within £100
                 break
-                
-            # Adjust gross income
-            ratio = target_net / net_income if net_income > 0 else 1.2
-            gross_income *= ratio
+            ratio = target_net_base / net_base if net_base > 0 else 1.2
+            gross_base *= ratio
         
-        # Calculate daily and hourly rates
-        daily_rate = gross_income / self.freelance_days_per_year
-        hourly_rate = daily_rate / self.hours_per_day
+        daily_rate_base = gross_base / self.freelance_days_per_year
+        hourly_rate_base = daily_rate_base / self.hours_per_day
         
-        # Add markup for freelance benefits/risks
-        markup_percentage = 0.15  # 15% markup for benefits, holiday, sick pay, etc.
-        daily_rate_with_markup = daily_rate * (1 + markup_percentage)
-        hourly_rate_with_markup = hourly_rate * (1 + markup_percentage)
+        # Second: Calculate gross needed with 20% markup for benefits/risks
+        gross_with_markup = target_net_with_markup * 1.4  # Starting estimate
+        for _ in range(20):  # Max iterations
+            tax_markup, ni_markup = self.calculate_tax_and_ni(gross_with_markup, use_allowance, allowance_fraction)
+            net_markup = gross_with_markup - tax_markup - ni_markup
+            if abs(net_markup - target_net_with_markup) < 100:  # Within £100
+                break
+            ratio = target_net_with_markup / net_markup if net_markup > 0 else 1.2
+            gross_with_markup *= ratio
+        
+        daily_rate_with_markup = gross_with_markup / self.freelance_days_per_year
+        hourly_rate_with_markup = daily_rate_with_markup / self.hours_per_day
         
         return {
             'scenario_name': scenario_name,
-            'gross_annual': gross_income,
-            'tax': tax,
-            'ni': ni,
-            'net_annual': gross_income - tax - ni,
-            'daily_rate': daily_rate,
-            'hourly_rate': hourly_rate,
+            # Base figures (matching current net)
+            'gross_annual_base': gross_base,
+            'tax_base': tax_base,
+            'ni_base': ni_base,
+            'net_annual_base': gross_base - tax_base - ni_base,
+            'daily_rate_base': daily_rate_base,
+            'hourly_rate_base': hourly_rate_base,
+            # With markup figures (+ 20% for benefits/risks)
+            'gross_annual': gross_with_markup,
+            'tax': tax_markup,
+            'ni': ni_markup,
+            'net_annual': gross_with_markup - tax_markup - ni_markup,
             'daily_rate_with_markup': daily_rate_with_markup,
             'hourly_rate_with_markup': hourly_rate_with_markup,
+            # Other info
+            'daily_rate': current_day_rate,
+            'hourly_rate': current_day_rate / self.hours_per_day,
             'use_allowance': use_allowance,
+            'allowance_fraction': allowance_fraction,
             'markup_percentage': markup_percentage * 100
         }
     
     def generate_pdf_proposal(self, current_pos, scenarios):
         """Generate a professional PDF proposal"""
-        filename = f"/Volumes/Marketing/Simone Morciano/python working folder/salary/Freelance_Rate_Proposal_Simone_Morciano_{datetime.now().strftime('%Y%m%d')}.pdf"
+        filename = f"D:\\Python playfolder\\rates\\Freelance_Rate_Proposal_Simone_Morciano_{datetime.now().strftime('%Y%m%d')}.pdf"
         
         doc = SimpleDocTemplate(filename, pagesize=A4, 
                               rightMargin=72, leftMargin=72, 
@@ -241,8 +234,8 @@ class FreelanceRateCalculator:
         # Calculate original values for comparison
         original_total_hours = self.weekly_hours * 52
         original_hourly_rate = self.current_annual_salary / original_total_hours
-        original_working_days = self.working_days_per_year - self.annual_leave_days
-        original_day_rate = self.current_annual_salary / original_working_days
+        original_working_days = original_total_hours / self.hours_per_day
+        original_day_rate = self.basic_rate * self.hours_per_day
         adjusted_monthly_net = current_pos['annual_net_estimate'] / 12
         
         current_data = [
@@ -297,30 +290,53 @@ class FreelanceRateCalculator:
         story.append(Spacer(1, 20))
         
         # Rate Options
-        story.append(Paragraph("PROPOSED DAILY RATES", styles['Heading2']))
+        story.append(Paragraph("PROPOSED DAILY RATE", styles['Heading2']))
         
         for scenario_key, scenario in scenarios.items():
-            if scenario_key == 'with_allowance':
-                story.append(Paragraph(f"Option 1: {scenario['scenario_name']}", styles['Heading3']))
-            else:
-                story.append(Paragraph(f"Option 2: {scenario['scenario_name']}", styles['Heading3']))
+            story.append(Paragraph(f"{scenario['scenario_name']}", styles['Heading3']))
             
             # Create paragraph objects for proper formatting
-            daily_rate_text = Paragraph(f"RECOMMENDED DAILY RATE<br/>Base Daily Rate + 15% for benefits/risks", styles['Normal'])
-            hourly_rate_text = Paragraph(f"RECOMMENDED HOURLY RATE<br/>Base Hourly Rate + 15% for benefits/risks", styles['Normal'])
+            section1_header = Paragraph(f"<b>TO MATCH CURRENT NET (£{scenario['net_annual_base']:,.0f}):</b>", styles['Normal'])
+            section2_header = Paragraph(f"<b>WITH {scenario['markup_percentage']:.0f}% MARKUP FOR BENEFITS/RISKS:</b>", styles['Normal'])
+            recommended_daily = Paragraph(f"<b>RECOMMENDED DAILY RATE</b><br/>(with {scenario['markup_percentage']:.0f}% for benefits/risks)", styles['Normal'])
+            recommended_hourly = Paragraph(f"<b>RECOMMENDED HOURLY RATE</b><br/>(with {scenario['markup_percentage']:.0f}% for benefits/risks)", styles['Normal'])
+            
+            # Calculate detailed tax breakdown for base scenario
+            allowance_used_base = self.personal_allowance * scenario['allowance_fraction']
+            taxable_income_base = max(0, scenario['gross_annual_base'] - allowance_used_base)
+            
+            # Calculate detailed tax breakdown for markup scenario
+            allowance_used_markup = self.personal_allowance * scenario['allowance_fraction']
+            taxable_income_markup = max(0, scenario['gross_annual'] - allowance_used_markup)
+            
+            # Round recommended rates
+            rounded_daily = 220  # Round up from 219.70
+            rounded_hourly = 30  # Round up from 29.29
             
             rate_data = [
                 ['Financial Metric', 'Amount'],
+                [section1_header, ''],
+                ['Required Annual Gross', f"£{scenario['gross_annual_base']:,.0f}"],
+                ['Personal Allowance (Full: £{:,})'.format(self.personal_allowance), f"£{self.personal_allowance:,.0f}"],
+                ['Personal Allowance Used ({:.0f}%)'.format(scenario['allowance_fraction'] * 100), f"£{allowance_used_base:,.0f}"],
+                ['Taxable Income', f"£{taxable_income_base:,.0f}"],
+                ['Income Tax (20%)', f"£{scenario['tax_base']:,.0f}"],
+                ['National Insurance (9%)', f"£{scenario['ni_base']:,.0f}"],
+                ['Net Income', f"£{scenario['net_annual_base']:,.0f}"],
+                ['Daily Rate Needed', f"£{scenario['daily_rate_base']:.2f}"],
+                ['Hourly Rate Needed', f"£{scenario['hourly_rate_base']:.2f}"],
+                ['', ''],
+                [section2_header, ''],
                 ['Required Annual Gross', f"£{scenario['gross_annual']:,.0f}"],
-                ['Income Tax', f"£{scenario['tax']:,.0f}"],
-                ['National Insurance', f"£{scenario['ni']:,.0f}"],
-                ['Annual Net Income', f"£{scenario['net_annual']:,.0f}"],
+                ['Personal Allowance (Full: £{:,})'.format(self.personal_allowance), f"£{self.personal_allowance:,.0f}"],
+                ['Personal Allowance Used ({:.0f}%)'.format(scenario['allowance_fraction'] * 100), f"£{allowance_used_markup:,.0f}"],
+                ['Taxable Income', f"£{taxable_income_markup:,.0f}"],
+                ['Income Tax (20%)', f"£{scenario['tax']:,.0f}"],
+                ['National Insurance (9%)', f"£{scenario['ni']:,.0f}"],
+                ['Net Income', f"£{scenario['net_annual']:,.0f}"],
                 ['', ''],
-                ['Base Daily Rate', f"£{scenario['daily_rate']:,.0f}"],
-                ['Base Hourly Rate', f"£{scenario['hourly_rate']:,.2f}"],
-                ['', ''],
-                [daily_rate_text, f"£{scenario['daily_rate_with_markup']:,.0f}"],
-                [hourly_rate_text, f"£{scenario['hourly_rate_with_markup']:,.2f}"]
+                [recommended_daily, f"£{rounded_daily}"],
+                [recommended_hourly, f"£{rounded_hourly}"]
             ]
             
             rate_table = Table(rate_data, colWidths=[4*inch, 2.5*inch])
@@ -345,18 +361,22 @@ class FreelanceRateCalculator:
         story.append(Paragraph("RATE JUSTIFICATION", styles['Heading2']))
         
         justification = f"""
-        <b>1. Equivalent Compensation:</b> The proposed rates ensure my net income remains equivalent 
-        to my current employment terms, including the anticipated 10% salary increase.<br/><br/>
+        <b>1. Equivalent Compensation:</b> The proposed rates are based on my current daily earnings 
+        of £{current_pos['current_day_rate']:.2f} per day (£{current_pos['current_day_rate']/self.hours_per_day:.2f}/hour), 
+        including the anticipated 10% salary increase.<br/><br/>
         
-        <b>2. Freelance Premium (15%):</b> The additional 15% markup accounts for:<br/>
-        • Loss of paid holiday entitlement ({self.annual_leave_days} days = £{(current_pos['effective_hourly_rate'] * self.hours_per_day * self.annual_leave_days):,.0f})<br/>
+        <b>2. Freelance Premium (20%):</b> The additional 20% markup accounts for:<br/>
+        • Loss of paid holiday entitlement ({self.annual_leave_days} days = £{(current_pos['current_day_rate'] * self.annual_leave_days):,.2f})<br/>
         • Loss of sick pay coverage<br/>
         • Absence of pension contributions<br/>
         • Increased administrative responsibilities<br/>
-        • Business risk and income variability<br/><br/>
+        • Business risk and income variability<br/>
+        • Self-employment costs (insurance, accounting, etc.)<br/><br/>
         
-        <b>3. Tax Efficiency:</b> Two options are provided to optimize tax efficiency based on 
-        overall annual income and personal allowance utilization.<br/><br/>
+        <b>3. Tax Efficiency:</b> The proposed rate uses a proportional personal allowance allocation:<br/>
+        • Full personal allowance for 2024/25: £{self.personal_allowance:,}<br/>
+        • Proportional allocation (working {self.freelance_days_per_week} of 5 days): £{int(self.personal_allowance * self.freelance_days_per_week / 5.0):,} (70%)<br/>
+        • This fairly reflects that this freelance work represents 70% of a standard full-time working week<br/><br/>
         
         <b>4. Professional Service:</b> The rates reflect the specialized expertise and dedicated 
         service provided to The Langham Estate.
